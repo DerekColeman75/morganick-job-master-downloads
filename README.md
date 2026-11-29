@@ -1,6 +1,6 @@
 # Morganick Job Master downloads
 
-Current crew preview: **0.1.0-preview.68-treatment-tail**. Windows 11, Intel/AMD x64.
+Current crew preview: **0.1.0-preview.69-regression-fixes**. Windows 11, Intel/AMD x64.
 
 ## Update your existing program
 

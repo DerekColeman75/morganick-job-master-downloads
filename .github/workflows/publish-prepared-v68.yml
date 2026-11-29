@@ -1,0 +1,135 @@
+name: Publish verified v68
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: mj-prepared-v68
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Use the exact tested SDK and compression runtime
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '10.0.404'
+      - name: Fetch and verify binary-only transfer
+        shell: python
+        run: |
+          import hashlib, json, pathlib, urllib.request
+          base = 'https://6b0bfdb51ba7a3a119c0d579--morganick-job-master.netlify.app'
+          def download(name):
+              with urllib.request.urlopen(base + '/' + name, timeout=90) as response:
+                  return response.read()
+          raw = download('plan.json')
+          if hashlib.sha256(raw).hexdigest() != 'a8fcc6c23b4819c738332c4bc1705744eb578d496fd5d81e9fdd40fa0aba1f6a':
+              raise RuntimeError('Transfer plan differs from locally verified plan')
+          plan = json.loads(raw)
+          allowed = {'v64-v68.patch','before.bin','after.bin','stable.json','NOTICES.txt','SHA256SUMS.txt','Program.cs','ZipTools.csproj','global.json'}
+          if set(plan['transfer']) != allowed or set(plan['assets']) != {'MJ-Updater.exe','MJ-Full-Portable.zip','stable.json','NOTICES.txt','SHA256SUMS.txt'}:
+              raise RuntimeError('Unexpected transfer or public asset set')
+          pathlib.Path('plan.json').write_bytes(raw)
+          for name, expected in plan['transfer'].items():
+              data = download(name)
+              if len(data) != expected['bytes'] or hashlib.sha256(data).hexdigest() != expected['sha256']:
+                  raise RuntimeError('Transfer hash/size mismatch: ' + name)
+              pathlib.Path(name).write_bytes(data)
+          with urllib.request.urlopen(plan['baselineZipUrl'], timeout=180) as response:
+              data = response.read()
+          if hashlib.sha256(data).hexdigest() != plan['baselineZipSha256']:
+              raise RuntimeError('Public v64 baseline differs')
+          pathlib.Path('baseline.zip').write_bytes(data)
+      - name: Reconstruct the exact locally tested full portable ZIP
+        shell: python
+        run: |
+          import base64, hashlib, io, json, pathlib, shutil, subprocess, zipfile
+          plan = json.loads(pathlib.Path('plan.json').read_text())
+          with zipfile.ZipFile('baseline.zip') as archive:
+              data = archive.read('Morganick.JobDataViewer.exe')
+          if hashlib.sha256(data).hexdigest() != plan['baselineExeSha256']:
+              raise RuntimeError('Baseline executable differs')
+          work = pathlib.Path('reconstruct')
+          work.mkdir()
+          exe = work / 'Morganick.JobDataViewer.exe'
+          exe.write_bytes(data)
+          patch = pathlib.Path('v64-v68.patch').resolve()
+          if patch.read_bytes().splitlines()[0] != b'diff --git a/Morganick.JobDataViewer.exe b/Morganick.JobDataViewer.exe':
+              raise RuntimeError('Unexpected binary patch path')
+          subprocess.run(['git','init','--quiet'],cwd=work,check=True)
+          subprocess.run(['git','apply','--binary',str(patch)],cwd=work,check=True)
+          if hashlib.sha256(exe.read_bytes()).hexdigest() != plan['assets']['MJ-Updater.exe']['sha256']:
+              raise RuntimeError('Reconstructed executable differs')
+          if subprocess.check_output(['dotnet','--version'],text=True).strip() != '10.0.404':
+              raise RuntimeError('SDK differs from tested compression runtime')
+          subprocess.run(['dotnet','build','ZipTools.csproj','-c','Release','--output','tool','--nologo'],check=True)
+          subprocess.run(['dotnet','tool/MJ.ReleaseZipTools.dll','rebuild',str(exe),'before.bin','after.bin','MJ-Full-Portable.zip'],check=True)
+          shutil.copyfile(exe, 'MJ-Updater.exe')
+          for name, expected in plan['assets'].items():
+              data = pathlib.Path(name).read_bytes()
+              if len(data) != expected['bytes'] or hashlib.sha256(data).hexdigest() != expected['sha256']:
+                  raise RuntimeError('Prepared asset hash/size mismatch: ' + name)
+          with zipfile.ZipFile('MJ-Full-Portable.zip') as archive:
+              if len(archive.namelist()) > 50 or archive.namelist().count('Morganick.JobDataViewer.exe') != 1:
+                  raise RuntimeError('Unexpected package entries')
+              if archive.read('Morganick.JobDataViewer.exe') != exe.read_bytes():
+                  raise RuntimeError('Package executable mismatch')
+          notice = json.loads(base64.b64decode(json.loads(pathlib.Path('stable.json').read_text())['Payload']))
+          if notice['Version'] != plan['version'] or notice['PackageSha256'].lower() != plan['assets']['MJ-Full-Portable.zip']['sha256'] or notice['PackageBytes'] != plan['assets']['MJ-Full-Portable.zip']['bytes']:
+              raise RuntimeError('Signed notice differs from verified package')
+          if notice['PackageUrl'] != 'https://github.com/DerekColeman75/morganick-job-master-downloads/releases/download/v68/MJ-Full-Portable.zip':
+              raise RuntimeError('Unexpected package URL')
+          print('All five public assets match the locally tested package byte for byte.')
+      - name: Publish verified files only
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, pathlib, urllib.request
+          repo = 'DerekColeman75/morganick-job-master-downloads'
+          plan = json.loads(pathlib.Path('plan.json').read_text())
+          def api(method, path, body=None, upload=False):
+              host = 'https://uploads.github.com' if upload else 'https://api.github.com'
+              data = json.dumps(body).encode() if isinstance(body, dict) else body
+              request = urllib.request.Request(host + '/repos/' + repo + path, data=data, method=method,
+                  headers={'Authorization':'Bearer ' + os.environ['GH_TOKEN'],'User-Agent':'Morganick-Verified-Publisher',
+                           'Accept':'application/vnd.github+json','Content-Type':'application/octet-stream' if upload else 'application/json',
+                           'X-GitHub-Api-Version':'2022-11-28'})
+              with urllib.request.urlopen(request, timeout=240) as response:
+                  return json.load(response)
+          releases = [r for r in api('GET','/releases?per_page=100') if r['tag_name'] == 'v68']
+          if len(releases) > 1:
+              raise RuntimeError('Multiple v68 releases require review; nothing published')
+          release = releases[0] if releases else api('POST','/releases',{
+              'tag_name':'v68','name':'Morganick Job Master v68','draft':True,'prerelease':False,
+              'body':'Fixes treatment reports that absorbed later operations into slurry or line flushing. Recorded fluid and pumping evidence can recover a missing handoff, with boundaries flagged for supervisor review. Re-read stages refreshes a cached or saved timeline only after confirmation and preserves other report fields. The editor shows its operation count and a visible scrollbar. Checked 34 real recordings, including ten explicit tail-completeness regressions. Raw files are unchanged. Full portable app; no separate .NET installation. Windows publisher signing is not configured. Release notes: https://morganick-job-master.netlify.app/changelog/#v68'})
+          if release['prerelease']:
+              raise RuntimeError('Unexpected release identity')
+          release_id = str(release['id'])
+          expected = plan['assets']
+          assets = {a['name']:a for a in release['assets']}
+          if set(assets) - set(expected):
+              raise RuntimeError('Unexpected release asset; nothing overwritten')
+          def matches(asset, name):
+              return asset['size'] == expected[name]['bytes'] and asset['digest'] == 'sha256:' + expected[name]['sha256']
+          if not release['draft']:
+              if set(assets) != set(expected) or any(not matches(assets[n],n) for n in expected):
+                  raise RuntimeError('Published release differs; nothing overwritten')
+              print('Matching v68 is already published; nothing changed')
+          else:
+              for name in expected:
+                  asset = assets.get(name)
+                  if asset is None:
+                      print('Uploading verified ' + name, flush=True)
+                      asset = api('POST','/releases/' + release_id + '/assets?name=' + name,pathlib.Path(name).read_bytes(),True)
+                  if not matches(asset,name):
+                      raise RuntimeError('Uploaded digest/size differs; release remains draft: ' + name)
+              final = api('GET','/releases/' + release_id)
+              assets = {a['name']:a for a in final['assets']}
+              if set(assets) != set(expected) or any(not matches(assets[n],n) for n in expected):
+                  raise RuntimeError('Final asset set differs; release remains draft')
+              result = api('PATCH','/releases/' + release_id,{'draft':False,'make_latest':'true'})
+              if result['draft'] or result['tag_name'] != 'v68':
+                  raise RuntimeError('Publication was not confirmed')
+              print('Published verified v68: ' + result['html_url'])

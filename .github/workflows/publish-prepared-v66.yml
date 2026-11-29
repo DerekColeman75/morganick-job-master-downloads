@@ -19,12 +19,12 @@ jobs:
         shell: python
         run: |
           import hashlib, json, pathlib, urllib.request
-          base = 'https://6b0bbedbbecc39951d25f0f9--morganick-job-master.netlify.app'
+          base = 'https://6b0bbf9cc4b8fdeed6618ad2--morganick-job-master.netlify.app'
           def download(name):
               with urllib.request.urlopen(base + '/' + name, timeout=90) as response:
                   return response.read()
           raw = download('plan.json')
-          if hashlib.sha256(raw).hexdigest() != '1780a2454bd779b4d39fbba2d30c75b779254947530adeaad5565fadb6a6a036':
+          if hashlib.sha256(raw).hexdigest() != '56677d223177a831eb7ad1d0502933d093a4476ad3528d739447130d2968b6c1':
               raise RuntimeError('Transfer plan differs from locally verified plan')
           plan = json.loads(raw)
           allowed = {'v64-v66.patch','before.bin','after.bin','stable.json','NOTICES.txt','SHA256SUMS.txt','Program.cs','ZipTools.csproj','global.json'}

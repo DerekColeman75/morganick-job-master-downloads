@@ -1,0 +1,83 @@
+name: Publish prepared v64
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: mj-prepared-v64
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify prepared public files and publish v64
+        shell: python
+        run: |
+          import base64, concurrent.futures, hashlib, io, json, os, pathlib, urllib.request, zipfile
+          base = 'https://6b0b71718ee5209cbcef1407--morganick-job-master.netlify.app'
+          repo = 'DerekColeman75/morganick-job-master-downloads'
+          release_id = 461960963
+          expected = {"MJ-Updater.exe":"97543c37bfa7fc1e41848bd2aec1b8becc4dec7bf45e30735e773423d2b7a80e","MJ-Full-Portable.zip":"1398bc8a038028abc992b3b8587702f90e1cfcb36fef8c08180080eb38baea49","stable.json":"7ee69b6af6ee9243f3a93bf3ee2ee6826d954ebceb779eab27b06791f7058a73","NOTICES.txt":"7ac75829f75d550100c084689fb2095f6a68a6203eb2c4e019a185f4be7afea3","SHA256SUMS.txt":"25b0ffbc5664c177491d5921cbd03a2471d5d22c2d68809f26baa8126c10bcac"}
+          def download(name):
+              with urllib.request.urlopen(base + '/' + name, timeout=90) as response:
+                  return response.read()
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+              parts = list(pool.map(download, ['package-%03d.part' % i for i in range(16)]))
+          package = b''.join(parts)
+          if len(package) != 66141076 or hashlib.sha256(package).hexdigest() != expected['MJ-Full-Portable.zip']:
+              raise RuntimeError('Prepared package hash or size differs')
+          files = {'MJ-Full-Portable.zip': package}
+          with zipfile.ZipFile(io.BytesIO(package)) as archive:
+              names = archive.namelist()
+              if names.count('Morganick.JobDataViewer.exe') != 1 or len(names) > 50:
+                  raise RuntimeError('Unexpected package entries')
+              files['MJ-Updater.exe'] = archive.read('Morganick.JobDataViewer.exe')
+          for name in ('stable.json', 'NOTICES.txt', 'SHA256SUMS.txt'):
+              files[name] = download(name)
+          if set(files) != set(expected):
+              raise RuntimeError('Unexpected public assets')
+          for name, data in files.items():
+              if hashlib.sha256(data).hexdigest() != expected[name]:
+                  raise RuntimeError('Prepared file hash differs: ' + name)
+          notice = json.loads(base64.b64decode(json.loads(files['stable.json'])['Payload']))
+          if notice['Version'] != '0.1.0-preview.64-jitter-trial+local-review' or notice['PackageSha256'].lower() != expected['MJ-Full-Portable.zip'] or notice['PackageBytes'] != len(package):
+              raise RuntimeError('Signed notice does not match prepared package')
+          if notice['PackageUrl'] != 'https://github.com/' + repo + '/releases/download/v64/MJ-Full-Portable.zip':
+              raise RuntimeError('Unexpected package URL')
+          def api(method, path, body=None, content_type='application/json', upload=False):
+              host = 'https://uploads.github.com' if upload else 'https://api.github.com'
+              data = json.dumps(body).encode() if isinstance(body, dict) else body
+              request = urllib.request.Request(host + '/repos/' + repo + path, data=data, method=method,
+                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'User-Agent': 'Morganick-Prepared-Publisher',
+                           'Accept': 'application/vnd.github+json', 'Content-Type': content_type, 'X-GitHub-Api-Version': '2022-11-28'})
+              with urllib.request.urlopen(request, timeout=180) as response:
+                  return json.load(response)
+          release = api('GET', '/releases/' + str(release_id))
+          if release['tag_name'] != 'v64' or release['prerelease']:
+              raise RuntimeError('Unexpected release identity')
+          assets = {a['name']: a for a in release['assets']}
+          if set(assets) - set(expected):
+              raise RuntimeError('Unexpected draft asset')
+          if not release['draft']:
+              if set(assets) != set(expected) or any(assets[n]['digest'] != 'sha256:' + expected[n] for n in expected):
+                  raise RuntimeError('Published release differs; nothing overwritten')
+              print('Matching v64 release is already published; nothing changed')
+          else:
+              for name, data in files.items():
+                  asset = assets.get(name)
+                  if asset is None:
+                      print('Uploading verified ' + name, flush=True)
+                      asset = api('POST', '/releases/' + str(release_id) + '/assets?name=' + name, data, 'application/octet-stream', True)
+                  if asset['size'] != len(data) or asset['digest'] != 'sha256:' + expected[name]:
+                      raise RuntimeError('Uploaded digest differs; release remains a draft: ' + name)
+              final = api('GET', '/releases/' + str(release_id))
+              assets = {a['name']: a for a in final['assets']}
+              if set(assets) != set(expected) or any(assets[n]['digest'] != 'sha256:' + expected[n] for n in expected):
+                  raise RuntimeError('Final uploaded asset set differs; release remains a draft')
+              result = api('PATCH', '/releases/' + str(release_id), {'draft': False, 'make_latest': 'true'})
+              if result['draft'] or result['tag_name'] != 'v64':
+                  raise RuntimeError('Release publication was not confirmed')
+              print('Published verified v64: ' + result['html_url'])

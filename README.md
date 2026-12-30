@@ -1,6 +1,8 @@
 # Morganick Job Master downloads
 
-Current crew preview: **0.1.0-preview.73-chart-workspace**. Windows 11, Intel/AMD x64.
+Current crew preview: **v74**. Windows 11, Intel/AMD x64.
+
+Replay a recording in Observer, click chart scales to adjust ticks, set flags for numbered plugs, or export a marked section to CSV. Save your draft before updating. See [what changed](https://morganick-job-master.netlify.app/changelog/#v74).
 
 ## Update your existing program
 
